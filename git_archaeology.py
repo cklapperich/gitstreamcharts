@@ -96,8 +96,8 @@ def _(mo):
 @app.cell
 def _(mo):
     granularity_select = mo.ui.dropdown(
-        options=["Year", "Quarter"],
-        value="Quarter",
+        options=["Year", "Quarter", "Month", "Week"],
+        value="Week",
         label="Time granularity",
     )
     return (granularity_select,)
@@ -133,6 +133,9 @@ def _():
         )
         pypi_name: str = Field(
             default="", description="PyPI package name (defaults to repo name)"
+        )
+        granularity: str = Field(
+            default="Quarter", description="Time granularity: Day, Week, Month, Quarter, Year"
         )
 
     return (RepoParams,)
@@ -170,7 +173,12 @@ def _(subprocess):
 
 
     def clone_or_update_repo(repo_url: str) -> Path:
-        """Clone repo if not cached, otherwise return cached path."""
+        """Clone repo if not cached, otherwise return cached path.
+        If repo_url is a local path to a git repo, use it directly."""
+        local_path = Path(repo_url).expanduser().resolve()
+        if local_path.is_dir() and (local_path / ".git").exists():
+            return local_path
+
         DOWNLOADS_DIR.mkdir(exist_ok=True)
         repo_path = get_cached_repo_path(repo_url)
 
@@ -397,7 +405,7 @@ def _(
         else params_form.value["repo_url"].strip()
     )
     # Accept short GitHub references like "koaning/scikit-lego"
-    if "/" in repo_url and not repo_url.startswith(("http://", "https://", "git@")):
+    if "/" in repo_url and not repo_url.startswith(("http://", "https://", "git@", "/", ".")):
         repo_url = f"https://github.com/{repo_url}"
     with mo.status.spinner(f"Cloning/updating repository..."):
         repo_path = clone_or_update_repo(repo_url)
@@ -458,14 +466,34 @@ def _(mo):
 
 
 @app.cell
-def _(granularity_select, pl, raw_df):
-    granularity = granularity_select.value
+def _(granularity_select, mo, pl, raw_df, repo_params):
+    granularity = repo_params.granularity if mo.app_meta().mode == "script" else granularity_select.value
 
     # Vectorized period derivation using native Polars dt ops
     ts_col = pl.from_epoch(pl.col("line_timestamp"), time_unit="s")
 
     if granularity == "Year":
         period_expr = ts_col.dt.year().cast(pl.Utf8).alias("period")
+    elif granularity == "Day":
+        period_expr = pl.concat_str(
+            ts_col.dt.year().cast(pl.Utf8),
+            pl.lit("-"),
+            ts_col.dt.month().cast(pl.Utf8).str.pad_start(2, "0"),
+            pl.lit("-"),
+            ts_col.dt.day().cast(pl.Utf8).str.pad_start(2, "0"),
+        ).alias("period")
+    elif granularity == "Month":
+        period_expr = pl.concat_str(
+            ts_col.dt.year().cast(pl.Utf8),
+            pl.lit("-"),
+            ts_col.dt.month().cast(pl.Utf8).str.pad_start(2, "0"),
+        ).alias("period")
+    elif granularity == "Week":
+        period_expr = pl.concat_str(
+            ts_col.dt.year().cast(pl.Utf8),
+            pl.lit("-W"),
+            ts_col.dt.week().cast(pl.Utf8).str.pad_start(2, "0"),
+        ).alias("period")
     else:  # Quarter
         period_expr = pl.concat_str(
             ts_col.dt.year().cast(pl.Utf8),
@@ -582,16 +610,29 @@ def _(
     df,
     granularity_select,
     invert_layers,
+    pl,
     show_versions,
 ):
-    color_title = "Year Added" if granularity_select.value == "Year" else "Quarter Added"
+    gran = granularity_select.value
+    color_title = f"{gran} Added"
     sort_order = "descending" if invert_layers.value else "ascending"
+
+    # Clip x-domain: find the first commit date where cumulative line_count
+    # exceeds 1% of max, to trim sparse outlier commits on the left edge
+    commit_totals = df.group_by("commit_date").agg(pl.col("line_count").sum()).sort("commit_date")
+    max_lines = commit_totals["line_count"].max() if len(commit_totals) > 0 else 0
+    threshold = max_lines * 0.01
+    significant = commit_totals.filter(pl.col("line_count") > threshold)
+    if len(significant) > 0:
+        x_domain = [significant["commit_date"][0], commit_totals["commit_date"][-1]]
+    else:
+        x_domain = None
 
     chart = (
         alt.Chart(df)
-        .mark_area()
+        .mark_area(clip=True)
         .encode(
-            x=alt.X("commit_date:T", title="Date"),
+            x=alt.X("commit_date:T", title="Date", scale=alt.Scale(domain=x_domain, clamp=True) if x_domain else alt.Scale()),
             y=alt.Y("line_count:Q", title="Lines of Code"),
             color=alt.Color(
                 "period:O",
@@ -618,11 +659,15 @@ def _(
 
 
 @app.cell
-def _(Path, alt, chart, date_lines, date_text, out, repo_name):
+def _(Path, alt, chart, date_lines, date_text, out, repo_name, repo_params):
     Path("charts").mkdir(exist_ok=True)
 
     clean_path = Path("charts") / (repo_name + "-clean.json")
     clean_path.write_text(out.to_json())
+
+    gran_suffix = repo_params.granularity.lower()
+    gran_path = Path("charts") / (repo_name + f"-{gran_suffix}.json")
+    gran_path.write_text(out.to_json())
 
     versioned_path = Path("charts") / (repo_name + "-versioned.json")
     if date_lines is not None:
